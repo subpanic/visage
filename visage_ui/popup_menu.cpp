@@ -20,9 +20,12 @@
  */
 
 #include "popup_menu.h"
+#include "popup_menu_search.h"
 
 #include "embedded/fonts.h"
 #include "visage_graphics/theme.h"
+
+#include <algorithm>
 
 namespace visage {
   VISAGE_THEME_COLOR(PopupMenuBackground, 0xff262a2e);
@@ -63,6 +66,36 @@ namespace visage {
 
   int PopupList::yForIndex(int index) const {
     return paletteValue(PopupSelectionPadding) + index * paletteValue(PopupOptionHeight);
+  }
+
+  void PopupList::moveHoverBy(int direction) {
+    const int count = numOptions();
+    int index = hover_index_;
+    if (index < 0)
+      index = direction > 0 ? count - 1 : 0;
+
+    for (int i = 0; i < count; ++i) {
+      index = (index + direction + count) % count;
+      if (options_[index].enabled() && !options_[index].isBreak()) {
+        hover_index_ = index;
+        makeHoverVisible();
+        redraw();
+        return;
+      }
+    }
+  }
+
+  void PopupList::makeHoverVisible() {
+    if (hover_index_ < 0)
+      return;
+
+    const float top = yForIndex(hover_index_);
+    const float bottom = top + paletteValue(PopupOptionHeight);
+    const float first_visible = std::min(top, bottom - height());
+    const float position = std::clamp(std::clamp(yPosition(), first_visible, top),
+                                      0.0f, std::max(0.0f, renderHeight() - height()));
+    if (position != yPosition())
+      setYPosition(position);
   }
 
   void PopupList::selectHoveredIndex() {
@@ -228,6 +261,25 @@ namespace visage {
     redraw();
   }
 
+  bool PopupList::mouseWheel(const MouseEvent& e) {
+    bool result;
+    if (immediate_scroll_) {
+      float position = std::clamp(yPosition() - e.precise_wheel_delta_y * kDefaultWheelSensitivity,
+                                  0.0f, std::max(0.0f, renderHeight() - height()));
+      result = position != yPosition();
+      if (result)
+        setYPosition(position);
+    }
+    else
+      result = ScrollableFrame::mouseWheel(e);
+
+    if (isVisible()) {
+      for (Listener* listener : listeners_)
+        listener->mouseMovedOnMenu(e.relativeTo(this).position, this);
+    }
+    return result;
+  }
+
   PopupMenuFrame::PopupMenuFrame(PopupMenu menu) :
       menu_(std::move(menu)), font_(10, fonts::Lato_Regular_ttf) {
     opacity_animation_.setTargetValue(1.0f);
@@ -242,6 +294,117 @@ namespace visage {
   }
 
   PopupMenuFrame::~PopupMenuFrame() = default;
+
+  void PopupMenuFrame::setSearchEditor(std::unique_ptr<Frame> editor) {
+    search_editor_ = editor.get();
+    addChild(std::move(editor), false);
+    setReceiveChildMouseEvents(true);
+    layout().setWidth(Dimension::widthPercent(100));
+    layout().setHeight(Dimension::heightPercent(100));
+    // A query replacement resets scroll immediately; no wheel animation should outlive it.
+    for (auto& list : lists_)
+      list.immediate_scroll_ = true;
+  }
+
+  void PopupMenuFrame::layoutSearchMenu() {
+    PopupList& list = lists_[0];
+    const float field_height = search_editor_->isVisible() ?
+        std::min(height(), paletteValue(PopupOptionHeight) + 4.0f) : 0.0f;
+    const float list_height = std::min(height() - field_height, list.renderHeight());
+    const float menu_width = std::min(width(), std::max(browse_width_, list.renderWidth()));
+    const float menu_height = field_height + list_height;
+    const float x = std::clamp(search_anchor_.x, 0.0f, width() - menu_width);
+    float y = search_anchor_.y;
+    if (y + menu_height > height())
+      y = search_top_ - menu_height;
+    y = std::clamp(y, 0.0f, height() - menu_height);
+
+    search_editor_->setBounds(x, y, menu_width, field_height);
+    list.setBounds(x, y + field_height, menu_width, list_height);
+    list.setScrollableHeight(list.renderHeight(), list_height);
+  }
+
+  void PopupMenuFrame::closeSubMenus(int list_index) {
+    lists_[list_index].resetOpenMenu();
+    for (int i = list_index + 1; i < kMaxSubMenus; ++i) {
+      lists_[i].setVisible(false);
+      lists_[i].resetOpenMenu();
+      lists_[i].setNoHover();
+      lists_[i].setYPosition(0);
+    }
+  }
+
+  void PopupMenuFrame::setSearchQuery(std::string_view query) {
+    if (done_ || search_focus_lost_ || (query.empty() && !search_editor_->isVisible()))
+      return;
+
+    stopTimer();
+    closeSubMenus(0);
+    hover_list_ = nullptr;
+    hover_index_ = -1;
+
+    auto results = popupSearchResults(menu_, query);
+    if (!query.empty() && results.empty())
+      results.emplace_back("No matches").enable(false);
+
+    PopupList& list = lists_[0];
+    list.setOptions(std::move(results));
+    list.setNoHover();
+    list.setYPosition(0);
+    for (auto& menu_list : lists_)
+      menu_list.enableMouseUp(true);
+
+    search_editor_->setVisible(!query.empty());
+    layoutSearchMenu();
+    if (!query.empty()) {
+      list.moveHoverBy(1);
+      hover_list_ = &list;
+      hover_index_ = list.hoverIndex();
+    }
+    list.redraw();
+  }
+
+  bool PopupMenuFrame::handleSearchKey(const KeyEvent& key) {
+    if (done_ || search_focus_lost_)
+      return true;
+
+    const KeyCode code = key.keyCode();
+    if (code == KeyCode::Escape) {
+      cancel();
+      return true;
+    }
+    if (code != KeyCode::Up && code != KeyCode::Down &&
+        code != KeyCode::Return && code != KeyCode::KPEnter)
+      return false;
+
+    PopupList& list = hover_list_ && hover_list_->isVisible() ? *hover_list_ : lists_[0];
+    const int list_index = &list - lists_;
+    stopTimer();
+    for (auto& menu_list : lists_)
+      menu_list.enableMouseUp(true);
+
+    if (code == KeyCode::Up || code == KeyCode::Down) {
+      closeSubMenus(list_index);
+      list.moveHoverBy(code == KeyCode::Down ? 1 : -1);
+      hover_list_ = &list;
+    }
+    else {
+      if (list.hoverIndex() < 0 && search_editor_->isVisible())
+        list.moveHoverBy(1);
+      const int index = list.hoverIndex();
+      const bool opens_submenu = index >= 0 && list.option(index).hasOptions() &&
+                                 !list.option(index).selectableHeader();
+      list.selectHoveredIndex();
+      if (done_)
+        return true;
+      if (opens_submenu && list_index + 1 < kMaxSubMenus) {
+        hover_list_ = &lists_[list_index + 1];
+        hover_list_->moveHoverBy(1);
+      }
+    }
+    hover_index_ = hover_list_ ? hover_list_->hoverIndex() : -1;
+    return true;
+  }
 
   void PopupMenuFrame::draw(Canvas& canvas) {
     float opacity = opacity_animation_.update();
@@ -260,7 +423,7 @@ namespace visage {
     parent_->addChild(std::move(self));
 
     setOnTop(true);
-    setBounds(parent_->bounds());
+    setBounds(search_editor_ ? parent_->localBounds() : parent_->bounds());
 
     for (int i = 1; i < kMaxSubMenus; ++i)
       lists_[i].setVisible(false);
@@ -269,28 +432,37 @@ namespace visage {
     setListFonts(font_);
 
     lists_[0].setOptions(menu_.options());
-    int h = std::min(height(), lists_[0].renderHeight());
-    int w = lists_[0].renderWidth();
-
-    Bounds window_bounds = parent_->relativeBounds(source);
-    int x = point.x == PopupMenu::kNotSet ? window_bounds.x() : window_bounds.x() + point.x;
-    int y = point.y == PopupMenu::kNotSet ? window_bounds.bottom() : window_bounds.y() + point.y;
-    int bottom = y + h;
-    int right = x + w;
-    if (bottom > height()) {
-      int top = point.y == PopupMenu::kNotSet ? window_bounds.y() : window_bounds.y() + point.y;
-      const int maxY = std::max(0, static_cast<int>(height()) - h);
-      y = std::max(0, std::min(top - h, maxY));
-    }
-    if (right > width())
-      x = std::max(0, static_cast<int>(width()) - w);
+    const Bounds window_bounds = parent_->relativeBounds(source);
+    const float anchor_x =
+        point.x == PopupMenu::kNotSet ? window_bounds.x() : window_bounds.x() + point.x;
+    const float anchor_y =
+        point.y == PopupMenu::kNotSet ? window_bounds.bottom() : window_bounds.y() + point.y;
+    const float top = point.y == PopupMenu::kNotSet ? window_bounds.y() : anchor_y;
 
     for (auto& list : lists_) {
       list.resetOpenMenu();
       list.setNoHover();
     }
 
-    lists_[0].setBounds(x, y, w, h);
+    if (search_editor_) {
+      search_anchor_ = { anchor_x, anchor_y };
+      search_top_ = top;
+      browse_width_ = lists_[0].renderWidth();
+      layoutSearchMenu();
+    }
+    else {
+      int h = std::min(height(), lists_[0].renderHeight());
+      int w = lists_[0].renderWidth();
+      int x = anchor_x;
+      int y = anchor_y;
+      if (y + h > height()) {
+        const int max_y = std::max(0, static_cast<int>(height()) - h);
+        y = std::max(0, std::min(static_cast<int>(top) - h, max_y));
+      }
+      if (x + w > width())
+        x = std::max(0, static_cast<int>(width()) - w);
+      lists_[0].setBounds(x, y, w, h);
+    }
     lists_[0].setVisible(true);
     lists_[0].redraw();
     opacity_animation_.target(true, true);
@@ -300,7 +472,8 @@ namespace visage {
     for (auto& list : lists_)
       list.enableMouseUp(false);
 
-    requestKeyboardFocus();
+    // Keep an active text receiver even before the first committed character reveals it.
+    (search_editor_ ? search_editor_ : this)->requestKeyboardFocus();
     redraw();
   }
 
@@ -310,7 +483,7 @@ namespace visage {
 
     // Restore before selection/cancel callbacks, which may open another popup or
     // remove the source. A click elsewhere already chose its own focus target.
-    if (hasKeyboardFocus()) {
+    if (hasKeyboardFocus() || (search_editor_ && search_editor_->hasKeyboardFocus())) {
       Frame* target = source_;
       while (target && !target->acceptsKeystrokes())
         target = target->parent();
@@ -319,12 +492,51 @@ namespace visage {
     }
   }
 
+  void PopupMenuFrame::cancel() {
+    if (search_editor_ && done_)
+      return;
+
+    exit();
+    menu_.onCancel().callback();
+  }
+
   void PopupMenuFrame::hierarchyChanged() {
     if (parent() == nullptr)
       startTimer(1);
   }
 
+  void PopupMenuFrame::resized() {
+    if (search_editor_ && lists_[0].isVisible()) {
+      closeSubMenus(0);
+      hover_list_ = nullptr;
+      hover_index_ = -1;
+      layoutSearchMenu();
+      lists_[0].makeHoverVisible();
+    }
+  }
+
+  void PopupMenuFrame::mouseDown(const MouseEvent& e) {
+    // The window focuses the nearest accepting ancestor on a list or scrollbar press.
+    if (search_editor_ && !done_ && !search_editor_->hasKeyboardFocus())
+      search_editor_->requestKeyboardFocus();
+  }
+
+  void PopupMenuFrame::searchFocusChanged(bool is_focused) {
+    if (done_)
+      return;
+
+    search_focus_lost_ = !is_focused;
+    if (search_focus_lost_)
+      startTimer(1);
+  }
+
   void PopupMenuFrame::focusChanged(bool is_focused, bool was_clicked) {
+    if (search_editor_) {
+      // Check after focus dispatch so transfers between the list and editor stay inside the popup.
+      searchFocusChanged(is_focused);
+      return;
+    }
+
     if (!is_focused && isVisible()) {
       startTimer(1);
       opacity_animation_.target(false);
@@ -336,6 +548,11 @@ namespace visage {
   void PopupMenuFrame::timerCallback() {
     if (parent_ && done_) {
       parent_->removeChild(this);
+      return;
+    }
+
+    if (search_focus_lost_) {
+      cancel();
       return;
     }
 
@@ -365,6 +582,9 @@ namespace visage {
   }
 
   void PopupMenuFrame::optionSelected(const PopupMenu& option, PopupList* list) {
+    if (search_editor_ && (done_ || search_focus_lost_ || !option.enabled() || option.isBreak()))
+      return;
+
     exit();
     if (isVisible()) {
       option.onSelection().callback(option.id());
@@ -383,6 +603,8 @@ namespace visage {
 
     lists_[source_index].setOpenMenu(lists_[source_index].hoverIndex());
     if (source_index < kMaxSubMenus - 1) {
+      if (search_editor_)
+        closeSubMenus(source_index + 1);
       lists_[source_index + 1].setOptions(option.options());
       int h = lists_[source_index + 1].renderHeight();
       int w = lists_[source_index + 1].renderWidth();
@@ -395,6 +617,18 @@ namespace visage {
       if (right > width())
         x = lists_[source_index].x() - w;
 
+      if (search_editor_) {
+        h = std::min<int>(h, height());
+        w = std::min<int>(w, width());
+        x = lists_[source_index].right();
+        if (x + w > width())
+          x = lists_[source_index].x() - w;
+        x = std::clamp(x, 0, std::max(0, static_cast<int>(width()) - w));
+        y = std::clamp(static_cast<int>(list->y() + selection_y - list->yPosition()), 0,
+                       std::max(0, static_cast<int>(height()) - h));
+        lists_[source_index + 1].setYPosition(0);
+      }
+
       lists_[source_index + 1].setBounds(x, y, w, h);
       lists_[source_index + 1].setNoHover();
       lists_[source_index + 1].setVisible(true);
@@ -402,6 +636,9 @@ namespace visage {
   }
 
   void PopupMenuFrame::moveHover(Point position, const PopupList* list) {
+    if (search_editor_ && (done_ || search_focus_lost_))
+      return;
+
     PopupList* last_hover_list = hover_list_;
     int last_hover_index = hover_index_;
     position += list->topLeft();
@@ -409,12 +646,18 @@ namespace visage {
     hover_index_ = -1;
     for (auto& sub_list : lists_) {
       if (sub_list.isVisible() && sub_list.bounds().contains(position)) {
-        sub_list.setHoverFromPosition(position - sub_list.topLeft() + Point(0, list->yPosition()));
+        const float scroll = search_editor_ ? sub_list.yPosition() : list->yPosition();
+        sub_list.setHoverFromPosition(position - sub_list.topLeft() + Point(0, scroll));
 
         hover_list_ = &sub_list;
         hover_index_ = hover_list_->hoverIndex();
+        if (search_editor_)
+          sub_list.redraw();
       }
     }
+    if (search_editor_ && search_editor_->isVisible())
+      return;
+
     if (hover_list_ != last_hover_list || hover_index_ != last_hover_index) {
       stopTimer();
       startTimer(kPauseMs);
@@ -423,6 +666,9 @@ namespace visage {
 
   void PopupMenuFrame::mouseUpOutside(Point position, PopupList* list) {
     position += list->topLeft();
+    if (search_editor_ && search_editor_->isVisible() && search_editor_->bounds().contains(position))
+      return;
+
     for (auto& sub_list : lists_) {
       if (sub_list.isVisible() && sub_list.bounds().contains(position)) {
         sub_list.selectFromPosition(position - sub_list.topLeft());
@@ -433,8 +679,7 @@ namespace visage {
     if (isRunning())
       return;
 
-    exit();
-    menu_.onCancel().callback();
+    cancel();
   }
 
   void ValueDisplay::showDisplay(const String& text, Bounds bounds, Font::Justification justification) {

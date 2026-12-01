@@ -27,6 +27,7 @@
 #include "visage_graphics/font.h"
 
 #include <climits>
+#include <string_view>
 
 namespace visage {
   class PopupMenu;
@@ -73,6 +74,13 @@ namespace visage {
     const int nativeShortcutModifiers() const { return shortcut_modifiers_; }
     const std::string& nativeShortcutCharacter() const { return shortcut_character_; }
 
+    PopupMenu& withSearchKeywords(std::string_view keywords) {
+      search_keywords_ = keywords;
+      return *this;
+    }
+
+    std::string_view searchKeywords() const { return search_keywords_; }
+
     bool enabled() const { return enabled_; }
 
     PopupMenu& setSelectableHeader(bool selectable) {
@@ -110,6 +118,7 @@ namespace visage {
 
     int shortcut_modifiers_ = 0;
     std::string shortcut_character_;
+    std::string search_keywords_;
     std::vector<PopupMenu> options_;
   };
 
@@ -153,15 +162,7 @@ namespace visage {
     void mouseMove(const MouseEvent& e) override;
     void mouseDrag(const MouseEvent& e) override;
     void mouseUp(const MouseEvent& e) override;
-    bool mouseWheel(const MouseEvent& e) override {
-      bool result = ScrollableFrame::mouseWheel(e);
-      if (!isVisible())
-        return result;
-
-      for (Listener* listener : listeners_)
-        listener->mouseMovedOnMenu(e.relativeTo(this).position, this);
-      return result;
-    }
+    bool mouseWheel(const MouseEvent& e) override;
     void addListener(Listener* listener) { listeners_.push_back(listener); }
     void resetOpenMenu() { menu_open_index_ = -1; }
     void setOpenMenu(int index) { menu_open_index_ = index; }
@@ -171,12 +172,18 @@ namespace visage {
     }
 
   private:
+    friend class PopupMenuFrame;
+
+    void moveHoverBy(int direction);
+    void makeHoverVisible();
+
     std::vector<Listener*> listeners_;
     std::vector<PopupMenu> options_;
     float opacity_ = 0.0f;
     int hover_index_ = -1;
     int menu_open_index_ = -1;
     bool enable_mouse_up_ = false;
+    bool immediate_scroll_ = false;
     Font font_;
   };
 
@@ -205,6 +212,8 @@ namespace visage {
 
     void exit();
     void hierarchyChanged() override;
+    void resized() override;
+    void mouseDown(const MouseEvent& e) override;
     void focusChanged(bool is_focused, bool was_clicked) override;
     void visibilityChanged() override { opacity_animation_.target(isVisible(), true); }
     void timerCallback() override;
@@ -217,7 +226,18 @@ namespace visage {
     void moveHover(Point position, const PopupList* list);
     float opacity() const { return opacity_animation_.value(); }
 
+  protected:
+    // The embedding application supplies its text-editing widget (not a VisageUi dependency).
+    void setSearchEditor(std::unique_ptr<Frame> editor);
+    void setSearchQuery(std::string_view query);
+    bool handleSearchKey(const KeyEvent& key);
+    void searchFocusChanged(bool is_focused);
+
   private:
+    void cancel();
+    void layoutSearchMenu();
+    void closeSubMenus(int list_index);
+
     PopupMenu menu_;
     Frame* parent_ = nullptr;
     Frame* source_ = nullptr;
@@ -227,6 +247,11 @@ namespace visage {
     int hover_index_ = -1;
     Font font_;
     PopupList* hover_list_ = nullptr;
+    Frame* search_editor_ = nullptr;
+    Point search_anchor_;
+    float search_top_ = 0.0f;
+    float browse_width_ = 0.0f;
+    bool search_focus_lost_ = false;
 
     VISAGE_LEAK_CHECKER(PopupMenuFrame)
   };

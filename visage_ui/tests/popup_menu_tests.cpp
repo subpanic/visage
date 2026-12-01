@@ -22,6 +22,7 @@
 #include "visage_graphics/canvas.h"
 #include "visage_graphics/font.h"
 #include "visage_ui/popup_menu.h"
+#include "visage_ui/popup_menu_search.h"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -172,6 +173,130 @@ TEST_CASE("PopupMenu callbacks", "[ui]") {
     menu.onCancel().callback();
     REQUIRE(cancel_called);
   }
+}
+
+TEST_CASE("Popup menu search keeps top-level options for an empty query", "[ui]") {
+  PopupMenu menu("Add");
+  menu.addOption(1, "Oscillator").select(true);
+  menu.addBreak();
+  PopupMenu effects("Effects", 2);
+  effects.addOption(3, "Delay").enable(false);
+  menu.addSubMenu(std::move(effects));
+
+  const auto results = popupSearchResults(menu, "");
+  REQUIRE(results.size() == 3);
+  REQUIRE(results[0].id() == 1);
+  REQUIRE(results[0].selected());
+  REQUIRE(results[1].isBreak());
+  REQUIRE(results[2].id() == 2);
+  REQUIRE(results[2].options().size() == 1);
+  REQUIRE(results[2].options()[0].id() == 3);
+  REQUIRE_FALSE(results[2].options()[0].enabled());
+}
+
+TEST_CASE("Popup menu search returns matching leaves in menu order", "[ui]") {
+  PopupMenu menu("Add");
+  menu.addOption(1, "Effect Monitor");
+
+  PopupMenu effects("Effects", 10);
+  effects.addOption(2, "Effect Delay").withSearchKeywords("Effect|Echo Effect");
+  PopupMenu color("Color", 11);
+  color.addBreak();
+  color.addOption(3, "Distortion");
+  effects.addSubMenu(std::move(color));
+  effects.addOption(4, "Reverb");
+  menu.addSubMenu(std::move(effects));
+
+  menu.addOption(5, "Chorus").withSearchKeywords("modulation|Time Effect");
+  menu.addOption(6, "Oscillator");
+
+  const auto results = popupSearchResults(menu, "fFeCt");
+  REQUIRE(results.size() == 5);
+  for (const auto& result : results) {
+    REQUIRE_FALSE(result.hasOptions());
+    REQUIRE_FALSE(result.isBreak());
+  }
+  REQUIRE(results[0].id() == 1);
+  REQUIRE(results[1].id() == 2);
+  REQUIRE(results[2].id() == 3);
+  REQUIRE(results[3].id() == 4);
+  REQUIRE(results[4].id() == 5);
+
+  const auto nested_category = popupSearchResults(menu, "oLo");
+  REQUIRE(nested_category.size() == 1);
+  REQUIRE(nested_category[0].id() == 3);
+}
+
+TEST_CASE("Popup menu search matches only within a single alias", "[ui]") {
+  PopupMenu menu("Add");
+  menu.addOption(1, "Delay").withSearchKeywords("|Audio||Freeze|");
+
+  const auto first_alias = popupSearchResults(menu, "uDi");
+  REQUIRE(first_alias.size() == 1);
+  REQUIRE(first_alias[0].id() == 1);
+  const auto second_alias = popupSearchResults(menu, "rEeZ");
+  REQUIRE(second_alias.size() == 1);
+  REQUIRE(second_alias[0].id() == 1);
+  REQUIRE(popupSearchResults(menu, "io||fr").empty());
+  REQUIRE(popupSearchResults(menu, "iofr").empty());
+  REQUIRE(popupSearchResults(menu, "|").empty());
+  REQUIRE(popupSearchResults(menu, "not found").empty());
+}
+
+TEST_CASE("Popup menu search matches non-ASCII substrings in labels and aliases", "[ui]") {
+  PopupMenu menu("Add");
+  menu.addOption(1, "Délay");
+  menu.addOption(2, "Hold").withSearchKeywords("Capture|Frözen");
+
+  const auto label_matches = popupSearchResults(menu, "éLA");
+  REQUIRE(label_matches.size() == 1);
+  REQUIRE(label_matches[0].id() == 1);
+
+  const auto alias_matches = popupSearchResults(menu, "RöZ");
+  REQUIRE(alias_matches.size() == 1);
+  REQUIRE(alias_matches[0].id() == 2);
+}
+
+TEST_CASE("Popup menu search preserves disabled leaves and disabled ancestry", "[ui]") {
+  PopupMenu menu("Add");
+  menu.addOption(1, "Add Voice");
+  menu.addOption(2, "Add Delay").enable(false);
+  PopupMenu effects("Effects");
+  effects.enable(false);
+  PopupMenu color("Color");
+  color.addOption(3, "Add Distortion");
+  effects.addSubMenu(std::move(color));
+  menu.addSubMenu(std::move(effects));
+
+  const auto results = popupSearchResults(menu, "add");
+  REQUIRE(results.size() == 3);
+  REQUIRE(results[0].enabled());
+  REQUIRE_FALSE(results[1].enabled());
+  REQUIRE_FALSE(results[2].enabled());
+  REQUIRE(menu.options()[2].options()[0].options()[0].enabled());
+}
+
+TEST_CASE("Popup menu search preserves each leaf's callbacks", "[ui]") {
+  std::vector<int> calls;
+  PopupMenu menu("Add");
+  menu.onSelection().add([&](int) { calls.push_back(-1); });
+  menu.addOption(7, "Delay").onSelection().add([&](int id) { calls.push_back(id); });
+
+  PopupMenu effects("Effects");
+  auto& second_delay = effects.addOption(7, "Delay");
+  second_delay.onSelection().add([&](int id) { calls.push_back(id * 2); });
+  second_delay.onSelection().add([&](int id) { calls.push_back(id * 3); });
+  second_delay.onCancel().add([&] { calls.push_back(0); });
+  menu.addSubMenu(std::move(effects));
+
+  const auto results = popupSearchResults(menu, "delay");
+  REQUIRE(results.size() == 2);
+  REQUIRE(calls.empty());
+  results[1].onSelection().callback(results[1].id());
+  results[0].onSelection().callback(results[0].id());
+  results[1].onCancel().callback();
+  const std::vector<int> expected_calls { 14, 21, 7, 0 };
+  REQUIRE(calls == expected_calls);
 }
 
 TEST_CASE("PopupMenu show functionality", "[ui]") {
