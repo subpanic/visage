@@ -86,7 +86,6 @@ namespace visage {
 
     ~TypeFace() { FreeTypeLibrary::doneFace(face_); }
 
-    int numGlyphs() const { return face_->num_glyphs; }
     std::string familyName() const { return face_->family_name; }
     std::string styleName() const { return face_->style_name; }
 
@@ -114,13 +113,9 @@ namespace visage {
   public:
     static constexpr int kChannels = 4;
 
-    PackedFont(const std::string& id, int size, const unsigned char* data, int data_size) :
-        id_(id), size_(size), data_size_(data_size) {
-      data_ = std::make_unique<unsigned char[]>(data_size);
-      std::memcpy(data_.get(), data, data_size);
-      type_face_ = std::make_unique<TypeFace>(size, data_.get(), data_size);
-      std::unique_ptr<PackedGlyph[]> glyphs = std::make_unique<PackedGlyph[]>(type_face_->numGlyphs());
-
+    PackedFont(int size, FontCache::Face& face) :
+        face_(face), size_(size),
+        type_face_(std::make_unique<TypeFace>(size, face.data.get(), face.data_size)) {
       packed_glyphs_['\n'] = Font::kNullPackedGlyph;
     }
 
@@ -129,6 +124,20 @@ namespace visage {
         bgfx::destroy(texture_handle_);
       type_face_ = nullptr;
     }
+
+    PackedFont* retain() {
+      ++ref_count_;
+      return this;
+    }
+
+    bool release() {
+      VISAGE_ASSERT(Thread::isMainThread());
+      VISAGE_ASSERT(ref_count_ > 0);
+      return --ref_count_ == 0;
+    }
+
+    bool stale() const { return ref_count_ == 0; }
+    FontCache::Face& face() const { return face_; }
 
     void resize() {
       if (bgfx::isValid(texture_handle_)) {
@@ -230,9 +239,6 @@ namespace visage {
     bgfx::TextureHandle& textureHandle() { return texture_handle_; }
     int lineHeight() const { return type_face_->lineHeight(); }
     int size() const { return size_; }
-    const unsigned char* data() const { return data_.get(); }
-    int dataSize() const { return data_size_; }
-    const std::string& id() const { return id_; }
 
   private:
     void packGlyph(PackedGlyph* packed_glyph, char32_t character) {
@@ -248,11 +254,10 @@ namespace visage {
     }
 
     PackedAtlasMap<char32_t> atlas_map_;
-    std::unique_ptr<TypeFace> type_face_;
-    std::string id_;
+    FontCache::Face& face_;
     int size_ = 0;
-    std::unique_ptr<unsigned char[]> data_;
-    int data_size_ = 0;
+    int ref_count_ = 0;
+    std::unique_ptr<TypeFace> type_face_;
 
     std::map<char32_t, PackedGlyph> packed_glyphs_;
     bgfx::TextureHandle texture_handle_ = { bgfx::kInvalidHandle };
@@ -266,30 +271,29 @@ namespace visage {
     return false;
   }
 
-  Font::Font(float size, const unsigned char* font_data, int data_size, float dpi_scale) :
-      size_(size), dpi_scale_(dpi_scale) {
-    native_size_ = std::round(size * (dpi_scale ? dpi_scale : 1.0f));
-    packed_font_ = FontCache::loadPackedFont(native_size_, font_data, data_size);
+  static int nativeFontSize(float size, float dpi_scale) {
+    return std::round(size * (dpi_scale ? dpi_scale : 1.0f));
   }
+
+  Font::Font(float size, const unsigned char* font_data, int data_size, float dpi_scale) :
+      size_(size), native_size_(nativeFontSize(size, dpi_scale)), dpi_scale_(dpi_scale),
+      packed_font_(FontCache::loadPackedFont(native_size_, font_data, data_size)) { }
 
   Font::Font(float size, const EmbeddedFile& file, float dpi_scale) :
-      size_(size), dpi_scale_(dpi_scale) {
-    native_size_ = std::round(size * (dpi_scale ? dpi_scale : 1.0f));
-    packed_font_ = FontCache::loadPackedFont(native_size_, file);
-  }
+      size_(size), native_size_(nativeFontSize(size, dpi_scale)), dpi_scale_(dpi_scale),
+      packed_font_(FontCache::loadPackedFont(native_size_, file)) { }
 
   Font::Font(float size, const std::string& file_path, float dpi_scale) :
-      size_(size), dpi_scale_(dpi_scale) {
-    native_size_ = std::round(size * (dpi_scale ? dpi_scale : 1.0f));
-    packed_font_ = FontCache::loadPackedFont(native_size_, file_path);
-  }
+      size_(size), native_size_(nativeFontSize(size, dpi_scale)), dpi_scale_(dpi_scale),
+      packed_font_(FontCache::loadPackedFont(native_size_, file_path)) { }
 
-  Font::Font(const Font& other) {
-    size_ = other.size_;
-    native_size_ = other.native_size_;
-    dpi_scale_ = other.dpi_scale_;
-    packed_font_ = FontCache::loadPackedFont(other.packed_font_);
-  }
+  Font::Font(const Font& source, float size, float dpi_scale) :
+      size_(size), native_size_(nativeFontSize(size, dpi_scale)), dpi_scale_(dpi_scale),
+      packed_font_(FontCache::loadPackedFont(native_size_, source.packed_font_)) { }
+
+  Font::Font(const Font& other) :
+      size_(other.size_), native_size_(other.native_size_), dpi_scale_(other.dpi_scale_),
+      packed_font_(other.packed_font_ ? other.packed_font_->retain() : nullptr) { }
 
   Font& Font::operator=(const Font& other) {
     Font copy(other);
@@ -301,20 +305,20 @@ namespace visage {
   }
 
   Font::~Font() {
-    if (packed_font_)
-      FontCache::returnPackedFont(packed_font_);
+    if (packed_font_ && packed_font_->release())
+      FontCache::instance()->has_stale_fonts_ = true;
   }
 
   Font Font::withDpiScale(float dpi_scale) const {
-    if (packed_font_ == nullptr)
-      return { size_, nullptr, 0, dpi_scale };
-    return { size_, packed_font_->data(), packed_font_->dataSize(), dpi_scale };
+    if (dpi_scale == dpi_scale_)
+      return *this;
+    return { *this, size_, dpi_scale };
   }
 
   Font Font::withSize(float size) const {
-    if (packed_font_ == nullptr)
-      return { size, nullptr, 0, dpi_scale_ };
-    return { size, packed_font_->data(), packed_font_->dataSize(), dpi_scale_ };
+    if (size == size_)
+      return *this;
+    return { *this, size, dpi_scale_ };
   }
 
   int Font::nativeWidthOverflowIndex(const char32_t* string, int string_length, float width,
@@ -487,76 +491,84 @@ namespace visage {
 
   FontCache::~FontCache() = default;
 
+  FontCache::Face::Face(const unsigned char* font_data, int font_data_size) :
+      data(std::make_unique<unsigned char[]>(font_data_size)), data_size(font_data_size) {
+    std::memcpy(data.get(), font_data, data_size);
+  }
+
+  FontCache::Face::Face(std::unique_ptr<unsigned char[]> font_data, int font_data_size) :
+      data(std::move(font_data)), data_size(font_data_size) { }
+
+  FontCache::Face::~Face() = default;
+
+  PackedFont* FontCache::Face::loadPackedFont(int size) {
+    auto packed_font = sizes.lower_bound(size);
+    if (packed_font == sizes.end() || packed_font->first != size)
+      packed_font = sizes.emplace_hint(packed_font, size, std::make_unique<PackedFont>(size, *this));
+    return packed_font->second->retain();
+  }
+
+  PackedFont* FontCache::loadPackedFont(int size, const EmbeddedFile& font) {
+    if (font.data == nullptr)
+      return nullptr;
+    std::string id = "embed: " + std::string(font.name);
+    return instance()->createOrLoadPackedFont(id, size, font.data, font.size);
+  }
+
   PackedFont* FontCache::loadPackedFont(int size, const std::string& file_path) {
-    std::string id = "file: " + file_path + " - " + std::to_string(size);
+    VISAGE_ASSERT(Thread::isMainThread());
+    std::string id = "file: " + file_path;
+    FontCache* cache = instance();
+    // File-backed variants share the snapshot already loaded for this path.
+    auto face = cache->cache_.find(id);
+    if (face != cache->cache_.end())
+      return face->second.loadPackedFont(size);
+
     File file(file_path);
     size_t file_size = 0;
     std::unique_ptr<unsigned char[]> data = loadFileData(file, file_size);
-    return instance()->createOrLoadPackedFont(id, size, data.get(), file_size);
+    return cache->cache_.try_emplace(id, std::move(data), file_size).first->second.loadPackedFont(size);
   }
 
-  PackedFont* FontCache::loadPackedFont(const PackedFont* packed_font) {
+  PackedFont* FontCache::loadPackedFont(int size, PackedFont* packed_font) {
     if (packed_font == nullptr)
       return nullptr;
-    return instance()->incrementPackedFont(packed_font->id());
+    if (size == packed_font->size())
+      return packed_font->retain();
+
+    VISAGE_ASSERT(Thread::isMainThread());
+    return packed_font->face().loadPackedFont(size);
   }
 
   PackedFont* FontCache::loadPackedFont(int size, const unsigned char* font_data, int data_size) {
     if (font_data == nullptr)
       return nullptr;
-    std::string id = FreeTypeLibrary::idForFont(font_data, data_size) + " - " + std::to_string(size);
+    std::string id = "raw: " + FreeTypeLibrary::idForFont(font_data, data_size);
     return instance()->createOrLoadPackedFont(id, size, font_data, data_size);
-  }
-
-  PackedFont* FontCache::incrementPackedFont(const std::string& id) {
-    ref_count_[cache_[id].get()]++;
-    return cache_[id].get();
   }
 
   PackedFont* FontCache::createOrLoadPackedFont(const std::string& id, int size,
                                                 const unsigned char* font_data, int data_size) {
     VISAGE_ASSERT(Thread::isMainThread());
 
-    if (cache_.count(id) == 0) {
-      TypeFaceData type_face_data(font_data, data_size);
-      if (type_face_data_lookup_.count(type_face_data) == 0) {
-        auto saved_data = std::make_unique<unsigned char[]>(data_size);
-        std::memcpy(saved_data.get(), font_data, data_size);
-        type_face_data.data = saved_data.get();
-        type_face_data_lookup_[type_face_data] = std::move(saved_data);
-      }
-
-      type_face_data.data = type_face_data_lookup_[type_face_data].get();
-      type_face_data_ref_count_[type_face_data]++;
-      cache_[id] = std::make_unique<PackedFont>(id, size, font_data, data_size);
-    }
-
-    return incrementPackedFont(id);
-  }
-
-  void FontCache::decrementPackedFont(PackedFont* packed_font) {
-    VISAGE_ASSERT(Thread::isMainThread());
-    ref_count_[packed_font]--;
-    int count = ref_count_[packed_font];
-    has_stale_fonts_ = has_stale_fonts_ || count == 0;
-    VISAGE_ASSERT(ref_count_[packed_font] >= 0);
+    auto face = cache_.try_emplace(id, font_data, data_size).first;
+    return face->second.loadPackedFont(size);
   }
 
   void FontCache::removeStaleFonts() {
-    for (auto it = ref_count_.begin(); it != ref_count_.end();) {
-      if (it->second)
-        ++it;
-      else {
-        TypeFaceData type_face_data(it->first->data(), it->first->dataSize());
-        type_face_data_ref_count_[type_face_data]--;
-        if (type_face_data_ref_count_[type_face_data] == 0) {
-          type_face_data_ref_count_.erase(type_face_data);
-          type_face_data_lookup_.erase(type_face_data);
-        }
-
-        cache_.erase(it->first->id());
-        it = ref_count_.erase(it);
+    for (auto face = cache_.begin(); face != cache_.end();) {
+      auto& sizes = face->second.sizes;
+      for (auto packed_font = sizes.begin(); packed_font != sizes.end();) {
+        if (packed_font->second->stale())
+          packed_font = sizes.erase(packed_font);
+        else
+          ++packed_font;
       }
+
+      if (sizes.empty())
+        face = cache_.erase(face);
+      else
+        ++face;
     }
     has_stale_fonts_ = false;
   }

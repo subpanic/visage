@@ -26,6 +26,7 @@
 #include "visage_file_embed/embedded_file.h"
 
 #include <map>
+#include <memory>
 #include <vector>
 
 namespace visage {
@@ -130,6 +131,8 @@ namespace visage {
     const PackedFont* packedFont() const { return packed_font_; }
 
   private:
+    Font(const Font& source, float size, float dpi_scale);
+
     int nativeWidthOverflowIndex(const char32_t* string, int string_length, float width,
                                  bool round = false, int character_override = 0) const;
     float nativeStringWidth(const char32_t* string, int length, int character_override = 0) const;
@@ -156,18 +159,20 @@ namespace visage {
     }
 
   private:
-    struct TypeFaceData {
-      TypeFaceData(const unsigned char* data, int data_size) : data(data), data_size(data_size) { }
-      const unsigned char* data = nullptr;
-      int data_size = 0;
+    friend class PackedFont;
 
-      bool operator<(const TypeFaceData& other) const {
-        if (data_size != other.data_size)
-          return data_size < other.data_size;
-        if (data == nullptr || other.data == nullptr)
-          return data < other.data;
-        return std::memcmp(data, other.data, data_size) < 0;
-      }
+    // A face entry stays alive as long as it owns any cached native size.
+    struct Face {
+      Face(const unsigned char* font_data, int font_data_size);
+      Face(std::unique_ptr<unsigned char[]> font_data, int font_data_size);
+      ~Face();
+
+      PackedFont* loadPackedFont(int size);
+
+      std::unique_ptr<unsigned char[]> data;
+      int data_size;
+      // Destroy the size-specific FreeType faces before freeing their backing bytes.
+      std::map<int, std::unique_ptr<PackedFont>> sizes;
     };
 
     static FontCache* instance() {
@@ -175,31 +180,18 @@ namespace visage {
       return &cache;
     }
 
-    static PackedFont* loadPackedFont(int size, const EmbeddedFile& font) {
-      std::string id = "embed: " + std::string(font.name) + " - " + std::to_string(size);
-      return instance()->createOrLoadPackedFont(id, size, font.data, font.size);
-    }
-
+    static PackedFont* loadPackedFont(int size, const EmbeddedFile& font);
     static PackedFont* loadPackedFont(int size, const std::string& file_path);
-    static PackedFont* loadPackedFont(const PackedFont* packed_font);
+    static PackedFont* loadPackedFont(int size, PackedFont* packed_font);
     static PackedFont* loadPackedFont(int size, const unsigned char* font_data, int data_size);
-
-    static void returnPackedFont(PackedFont* packed_font) {
-      instance()->decrementPackedFont(packed_font);
-    }
 
     FontCache();
 
-    PackedFont* incrementPackedFont(const std::string& id);
     PackedFont* createOrLoadPackedFont(const std::string& id, int size,
                                        const unsigned char* font_data, int data_size);
-    void decrementPackedFont(PackedFont* packed_font);
     void removeStaleFonts();
 
-    std::map<std::string, std::unique_ptr<PackedFont>> cache_;
-    std::map<PackedFont*, int> ref_count_;
-    std::map<TypeFaceData, std::unique_ptr<unsigned char[]>> type_face_data_lookup_;
-    std::map<TypeFaceData, int> type_face_data_ref_count_;
+    std::map<std::string, Face> cache_;
     bool has_stale_fonts_ = false;
   };
 }
