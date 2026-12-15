@@ -21,6 +21,7 @@
 
 #include "image.h"
 
+#include <algorithm>
 #include <bgfx/bgfx.h>
 #include <bimg/decode.h>
 #include <bx/allocator.h>
@@ -38,7 +39,7 @@ namespace visage {
   class ImageAtlasTexture {
   public:
     explicit ImageAtlasTexture(int width, int height, ImageAtlas::DataType data_type) :
-        width_(width), height_(height), data_type_(data_type) { }
+        width_(width), height_(height), data_type_(data_type), dirty_top_(height) { }
 
     ~ImageAtlasTexture() { destroyHandle(); }
 
@@ -55,8 +56,11 @@ namespace visage {
 
     void checkHandle() {
       if (!bgfx::isValid(texture_handle_)) {
-        if (data_type_ == ImageAtlas::DataType::Float32)
+        if (data_type_ == ImageAtlas::DataType::Float32) {
+          float_pixels_.resize(static_cast<size_t>(width_) * height_ * kBytesPerPixel);
+          dirty_rows_.resize(height_);
           texture_handle_ = bgfx::createTexture2D(width_, height_, false, 1, bgfx::TextureFormat::R32F);
+        }
         else
           texture_handle_ = bgfx::createTexture2D(width_, height_, false, 1, bgfx::TextureFormat::RGBA8);
       }
@@ -64,15 +68,101 @@ namespace visage {
 
     void updateTexture(const unsigned char* data, int x, int y, int width, int height) {
       VISAGE_ASSERT(bgfx::isValid(texture_handle_));
+      if (data_type_ == ImageAtlas::DataType::Float32) {
+        stageFloatUpdate(data, x, y, width, height);
+        return;
+      }
+
       bgfx::updateTexture2D(texture_handle_, 0, 0, x, y, width, height,
-                            bgfx::copy(data, width * height * 4));
+                            bgfx::copy(data, width * height * kBytesPerPixel));
+    }
+
+    void discardPendingUpdates() {
+      if (dirty_top_ < dirty_bottom_)
+        std::fill(dirty_rows_.begin() + dirty_top_, dirty_rows_.begin() + dirty_bottom_, DirtyRow {});
+      dirty_top_ = height_;
+      dirty_bottom_ = 0;
+    }
+
+    void flushUpdates() {
+      for (int top = dirty_top_; top < dirty_bottom_;) {
+        if (dirty_rows_[top].right == 0) {
+          ++top;
+          continue;
+        }
+
+        int left = width_;
+        int right = 0;
+        int bottom = top;
+        // Rows of graph samples are separated by the packer's padding.
+        for (int y = top; y < dirty_bottom_ && y - bottom <= ImageAtlas::kImageBuffer; ++y) {
+          DirtyRow& row = dirty_rows_[y];
+          if (row.right == 0)
+            continue;
+
+          left = std::min(left, row.left);
+          right = std::max(right, row.right);
+          bottom = y + 1;
+          row = {};
+        }
+        uploadFloatRect(left, top, right - left, bottom - top);
+        top = bottom;
+      }
+      dirty_top_ = height_;
+      dirty_bottom_ = 0;
     }
 
   private:
+    static constexpr int kBytesPerPixel = 4;
+
+    struct DirtyRow {
+      int left = 0;
+      int right = 0;
+    };
+
+    void stageFloatUpdate(const unsigned char* data, int x, int y, int width, int height) {
+      if (width == 0 || height == 0)
+        return;
+
+      size_t pitch = static_cast<size_t>(width_) * kBytesPerPixel;
+      size_t row_bytes = static_cast<size_t>(width) * kBytesPerPixel;
+      unsigned char* pixels = float_pixels_.data() + y * pitch + x * kBytesPerPixel;
+      int right = x + width;
+      for (int row = 0; row < height; ++row) {
+        std::memcpy(pixels + row * pitch, data + row * row_bytes, row_bytes);
+        DirtyRow& dirty = dirty_rows_[y + row];
+        dirty.left = dirty.right == 0 ? x : std::min(dirty.left, x);
+        dirty.right = std::max(dirty.right, right);
+      }
+      dirty_top_ = std::min(dirty_top_, y);
+      dirty_bottom_ = std::max(dirty_bottom_, y + height);
+    }
+
+    void uploadFloatRect(int x, int y, int width, int height) {
+      size_t pitch = static_cast<size_t>(width_) * kBytesPerPixel;
+      size_t row_bytes = static_cast<size_t>(width) * kBytesPerPixel;
+      const unsigned char* pixels = float_pixels_.data() + y * pitch + x * kBytesPerPixel;
+      uint32_t size = row_bytes * height;
+      const bgfx::Memory* memory;
+      if (height == 1 || row_bytes == pitch)
+        memory = bgfx::copy(pixels, size);
+      else {
+        // Pack just this rectangle into bgfx-owned memory without copying the atlas stride.
+        memory = bgfx::alloc(size);
+        for (int row = 0; row < height; ++row)
+          std::memcpy(memory->data + row * row_bytes, pixels + row * pitch, row_bytes);
+      }
+      bgfx::updateTexture2D(texture_handle_, 0, 0, x, y, width, height, memory);
+    }
+
     int width_ = 0;
     int height_ = 0;
     ImageAtlas::DataType data_type_ = ImageAtlas::DataType::RGBA8;
     bgfx::TextureHandle texture_handle_ = BGFX_INVALID_HANDLE;
+    std::vector<unsigned char> float_pixels_;
+    std::vector<DirtyRow> dirty_rows_;
+    int dirty_top_;
+    int dirty_bottom_ = 0;
   };
 
   ImageAtlas::PackedImageReference::~PackedImageReference() {
@@ -151,7 +241,7 @@ namespace visage {
   }
 
   void ImageAtlas::updateImage(const PackedImageRect* image) const {
-    if (texture_ == nullptr || !bgfx::isValid(texture_->handle()))
+    if (texture_ == nullptr || !texture_->hasHandle() || (repacked_ && data_type_ == DataType::Float32))
       return;
 
     PackedRect packed_rect = atlas_map_.rectForId(image);
@@ -186,12 +276,15 @@ namespace visage {
     VISAGE_ASSERT(texture_.get());
     if (!texture_->hasHandle() || repacked_) {
       texture_->checkHandle();
+      // Pending rows may refer to the old layout. Restage only live rectangles.
+      texture_->discardPendingUpdates();
+      repacked_ = false;
       for (auto& image : images_) {
         if (stale_images_.count(image.first) == 0)
           updateImage(image.second.get());
       }
-      repacked_ = false;
     }
+    texture_->flushUpdates();
     return texture_->handle();
   }
 

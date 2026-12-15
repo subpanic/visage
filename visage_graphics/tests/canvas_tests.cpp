@@ -541,3 +541,101 @@ TEST_CASE("Canvas edge cases", "[graphics]") {
     REQUIRE_NOTHROW(canvas.circle(100, 100, 500));
   }
 }
+
+#if !VISAGE_EMSCRIPTEN
+TEST_CASE("Canvas float atlas preserves retained and updated data across frames", "[graphics]") {
+  static constexpr int kWidth = 128;
+  static constexpr int kRetainedHeight = 48;
+  static constexpr int kNumTraces = 6;
+  static constexpr int kTraceSpacing = 24;
+  static constexpr int kTraceHeight = 16;
+
+  Region retained;
+  Region traces;
+  Canvas canvas;
+  canvas.setWindowless(kWidth, kRetainedHeight + kNumTraces * kTraceSpacing);
+  retained.setBounds(0, 0, kWidth, kRetainedHeight);
+  traces.setBounds(0, kRetainedHeight, kWidth, kNumTraces * kTraceSpacing);
+  canvas.addRegion(&retained);
+  canvas.addRegion(&traces);
+
+  canvas.setColor(0xff000000);
+  canvas.fill(0, 0, canvas.width(), canvas.height());
+
+  HeatMapData quadrants(63, 47);
+  for (int y = 0; y < quadrants.height(); ++y) {
+    for (int x = 0; x < quadrants.width(); ++x)
+      quadrants.set(x, y, (x < quadrants.width() / 2) != (y < quadrants.height() / 2) ? 1.0f : 0.0f);
+  }
+  const Brush heat_colors = Brush::vertical(0xffff0000, 0xff0000ff);
+  canvas.beginRegion(&retained);
+  canvas.setColor(heat_colors);
+  canvas.heatMap(quadrants, 8, 0, 80, kRetainedHeight);
+  canvas.endRegion();
+
+  auto check_retained = [](const Screenshot& screenshot) {
+    REQUIRE(screenshot.sample(28, 12).hexRed() >= 0xfe);
+    REQUIRE(screenshot.sample(68, 12).hexBlue() >= 0xfe);
+    REQUIRE(screenshot.sample(28, 36).hexBlue() >= 0xfe);
+    REQUIRE(screenshot.sample(68, 36).hexRed() >= 0xfe);
+  };
+
+  auto check_frame = [&](int points, bool swapped, bool grow) {
+    CAPTURE(points, swapped, grow);
+    traces.invalidate();
+    canvas.beginRegion(&traces);
+    if (grow) {
+      // This rectangle must pack before the retained heat map, moving it to new rows.
+      HeatMapData tall_map(127, 51);
+      canvas.setColor(heat_colors);
+      canvas.heatMap(tall_map, 96, 0, 24, traces.height());
+    }
+    canvas.setColor(0xff00ff00);
+    GraphData trace(points);
+    for (int i = 0; i < kNumTraces; ++i) {
+      bool upper = (i % 2 == 0) != swapped;
+      for (int j = 0; j < points; ++j)
+        trace[j] = upper ? 0.25f : 0.75f;
+      canvas.graphLine(trace, 8, i * kTraceSpacing, 80, kTraceHeight, 5);
+    }
+    canvas.endRegion();
+
+    canvas.submit();
+    const Screenshot& screenshot = canvas.takeScreenshot();
+    check_retained(screenshot);
+    for (int i = 0; i < kNumTraces; ++i) {
+      CAPTURE(i);
+      int y = kRetainedHeight + i * kTraceSpacing;
+      bool upper = (i % 2 == 0) != swapped;
+      REQUIRE(screenshot.sample(48, y + (upper ? 4 : 12)).hexGreen() >= 0xfe);
+      REQUIRE(screenshot.sample(48, y + (upper ? 12 : 4)).hexGreen() <= 0x01);
+    }
+    if (grow) {
+      REQUIRE(screenshot.sample(104, 84).hexRed() >= 0xfe);
+    }
+    else {
+      REQUIRE(screenshot.sample(104, 84).hexRed() <= 0x01);
+    }
+  };
+
+  canvas.submit();
+  check_retained(canvas.takeScreenshot());
+  const int original_height = canvas.dataAtlas()->height();
+
+  check_frame(63, false, false);
+  const int trace_height = canvas.dataAtlas()->height();
+  REQUIRE(trace_height > original_height);
+
+  // Two new rows fit before the old traces must be dropped in a same-size repack.
+  check_frame(62, true, false);
+  REQUIRE(canvas.dataAtlas()->height() == trace_height);
+
+  check_frame(127, false, true);
+  const int grown_height = canvas.dataAtlas()->height();
+  REQUIRE(grown_height > trace_height);
+
+  // The taller atlas has room for these replacements without a repack or handle change.
+  check_frame(126, true, false);
+  REQUIRE(canvas.dataAtlas()->height() == grown_height);
+}
+#endif
