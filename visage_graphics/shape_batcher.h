@@ -382,9 +382,21 @@ namespace visage {
 
     template<typename T>
     void addShape(T shape, BlendMode blend = BlendMode::Alpha) {
+      const bool radial_gradient = shape.radialGradient();
+      if constexpr (!std::is_same_v<T, ShaderWrapper> &&
+                    !std::is_same_v<T, MultiPassShaderWrapper> && !std::is_same_v<T, SampleRegion>) {
+        // Appending to the tail leaves this shape after every previously recorded shape.
+        // Avoid scanning their areas, which is quadratic for long runs of disjoint shapes.
+        // Keep the legacy placement for custom draws that can depend on render-target state.
+        if (!batches_.empty() && batches_.back()->match(shape.batch_id, blend, radial_gradient)) {
+          reinterpret_cast<ShapeBatch<T>*>(batches_.back().get())->addShape(std::move(shape));
+          return;
+        }
+      }
+
       int batch_index = batchIndex(shape, blend);
       bool match = batch_index < batches_.size() &&
-                   batches_[batch_index]->match(shape.batch_id, blend, shape.radialGradient());
+                   batches_[batch_index]->match(shape.batch_id, blend, radial_gradient);
       ShapeBatch<T>* batch = match ? reinterpret_cast<ShapeBatch<T>*>(batches_[batch_index].get()) :
                                      createNewBatch<T>(shape.batch_id, blend, batch_index);
 
