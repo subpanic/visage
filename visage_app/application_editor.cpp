@@ -28,6 +28,9 @@
 #include "window_event_handler.h"
 
 #include "visage_utils/draw_metrics.h"
+#ifdef VISAGE_FRAME_PROBE_HEADER
+#include VISAGE_FRAME_PROBE_HEADER
+#endif
 
 namespace visage {
   TopLevelFrame::TopLevelFrame(ApplicationEditor* editor) : editor_(editor) { }
@@ -129,7 +132,12 @@ namespace visage {
 
     window_->setDrawCallback([this](double time) {
       canvas_->updateTime(time);
-      EventManager::instance().checkEventTimers();
+      {
+#ifdef VISAGE_FRAME_PROBE_HEADER
+        frame_probe::Scope timers{frame_probe::pending.timers};
+#endif
+        EventManager::instance().checkEventTimers();
+      }
       drawWindow();
     });
 
@@ -150,6 +158,9 @@ namespace visage {
     window_event_handler_ = nullptr;
     window_ = nullptr;
     canvas_->removeFromWindow();
+#ifdef VISAGE_FRAME_PROBE_HEADER
+    frame_probe::flush();
+#endif
   }
 
   void ApplicationEditor::refreshWindowFrameBuffer() {
@@ -164,9 +175,15 @@ namespace visage {
     if (width() == 0 || height() == 0)
       return;
 
+#ifdef VISAGE_FRAME_PROBE_HEADER
+    ++frame_probe::pending.polls;
+#endif
     // Leave dirty regions intact while the previous frame holds the render buffer.
     // Waiting in bgfx::frame() here also stalls the host's native window move loop.
     if (!Renderer::frameReady()) {
+#ifdef VISAGE_FRAME_PROBE_HEADER
+      ++frame_probe::pending.busy;
+#endif
       return;
     }
 
@@ -177,7 +194,13 @@ namespace visage {
     DrawMetricsCollector::instance().beginFrame();
 #endif
 
+#ifdef VISAGE_FRAME_PROBE_HEADER
+    frame_probe::Frame probe(static_cast<unsigned>(stale_children_.size()));
+#endif
     drawStaleChildren();
+#ifdef VISAGE_FRAME_PROBE_HEADER
+    probe.endRecord();
+#endif
     canvas_->submit();
 
 #if VISAGE_DRAW_METRICS
@@ -205,12 +228,19 @@ namespace visage {
     drawing_children_.clear();
     std::swap(stale_children_, drawing_children_);
     for (Frame* child : drawing_children_) {
-      if (child->isDrawing())
+      if (child->isDrawing()) {
+#ifdef VISAGE_FRAME_PROBE_HEADER
+        frame_probe::ChildScope probe{typeid(*child)};
+#endif
         child->drawToRegion(*canvas_);
+      }
     }
     for (auto it = stale_children_.begin(); it != stale_children_.end();) {
       Frame* child = *it;
       if (std::find(drawing_children_.begin(), drawing_children_.end(), child) == drawing_children_.end()) {
+#ifdef VISAGE_FRAME_PROBE_HEADER
+        frame_probe::ChildScope probe{typeid(*child)};
+#endif
         child->drawToRegion(*canvas_);
         it = stale_children_.erase(it);
       }

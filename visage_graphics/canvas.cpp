@@ -26,6 +26,9 @@
 #include "theme.h"
 
 #include <bgfx/bgfx.h>
+#ifdef VISAGE_FRAME_PROBE_HEADER
+#include VISAGE_FRAME_PROBE_HEADER
+#endif
 
 namespace visage {
   bool Canvas::swapChainSupported() {
@@ -70,6 +73,9 @@ namespace visage {
   }
 
   int Canvas::submit(int submit_pass) {
+#ifdef VISAGE_FRAME_PROBE_HEADER
+    frame_probe::Submission probe;
+#endif
     default_region_.computeBackdropCount();
     int submission = submit_pass;
     int last_submission = submission - 1;
@@ -91,13 +97,25 @@ namespace visage {
       layers_[i]->clearInvalidRects();
 
     if (submission > submit_pass) {
+#ifdef VISAGE_FRAME_PROBE_HEADER
+      probe.layersDone();
+#endif
       composite_layer_.invalidate();
       submission = composite_layer_.submit(submission, 0);
+#ifdef VISAGE_FRAME_PROBE_HEADER
+      probe.compositeDone();
+#endif
       bgfx::frame();
       if (render_frame_ == 0)
         bgfx::frame();
+#ifdef VISAGE_FRAME_PROBE_HEADER
+      probe.frameDone();
+#endif
 
       const bgfx::Stats* stats = bgfx::getStats();
+#ifdef VISAGE_FRAME_PROBE_HEADER
+      probe.finish(*stats);
+#endif
       if (stats->gpuTimerFreq > 0) {
         int64_t gpuElapsed = stats->gpuTimeEnd - stats->gpuTimeBegin;
         last_gpu_time_ms_ = static_cast<float>(gpuElapsed * 1000.0 / stats->gpuTimerFreq);

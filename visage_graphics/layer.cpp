@@ -24,6 +24,9 @@
 #include "canvas.h"
 #include "region.h"
 #include "renderer.h"
+#ifdef VISAGE_FRAME_PROBE_HEADER
+#include VISAGE_FRAME_PROBE_HEADER
+#endif
 
 #include <bgfx/bgfx.h>
 
@@ -208,16 +211,25 @@ namespace visage {
   }
 
   void Layer::invalidateRectInRegion(IBounds rect, const Region* region) {
+#ifdef VISAGE_FRAME_PROBE_HEADER
+    frame_probe::InvalidationScope probe;
+#endif
     IBounds region_bounds = boundsForRegion(region);
     rect = rect + IPoint(region_bounds.x(), region_bounds.y());
     rect = rect.intersection(region_bounds);
 
     std::vector<IBounds>& invalid_rects = invalid_rects_[region];
+#ifdef VISAGE_FRAME_PROBE_HEADER
+    probe.observe(invalid_rects.size());
+#endif
 
     for (auto it = invalid_rects.begin(); it != invalid_rects.end();) {
       IBounds& invalid_rect = *it;
       if (invalid_rect.contains(rect)) {
         moveToVector(invalid_rects, invalid_rect_pieces_);
+#ifdef VISAGE_FRAME_PROBE_HEADER
+        probe.observe(invalid_rects.size());
+#endif
         return;
       }
 
@@ -231,6 +243,9 @@ namespace visage {
 
     invalid_rects.push_back(rect);
     moveToVector(invalid_rects, invalid_rect_pieces_);
+#ifdef VISAGE_FRAME_PROBE_HEADER
+    probe.observe(invalid_rects.size());
+#endif
   }
 
   void Layer::checkBackdropInvalidation(const std::vector<IBounds>& top_level_invalid_rects) {
