@@ -30,13 +30,14 @@ void main() {
   float range_start = floor(percent.x * resolution - range);
   float range_end = ceil(percent.x * resolution + range);
 
-  float last_x = range_start * v_dimensions.x / resolution;
+  float last_x = range_start / convert;
   float last_y = v_dimensions.y * texture2D(s_texture, start_data + vec2(clamp(u_atlas_scale.x * range_start, 0.0, data_width), 0.0)).r;
 
   float distance = (thickness + 1.0) * (thickness + 1.0);
-  // TODO: Could define the range at compile time
+  // The first point is already loaded. Start with the first real segment;
+  // sampling it again would also project onto a zero-length segment.
   float span = min(20.0, max(1.0, range_end - range_start));
-  for (float i = 0.0; i <= span; ++i) {
+  for (float i = 1.0; i <= span; ++i) {
     float sample_index = range_start + i;
     float x = sample_index / convert;
     float y = v_dimensions.y * texture2D(s_texture, start_data + vec2(clamp(u_atlas_scale.x * sample_index, 0.0, data_width), 0.0)).r;

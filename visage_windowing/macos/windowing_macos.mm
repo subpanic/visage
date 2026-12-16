@@ -340,7 +340,10 @@ namespace visage {
 }
 
 - (void)drawInMTKView:(MTKView*)view {
-  if (!view.currentDrawable || !view.currentRenderPassDescriptor)
+  // bgfx acquires and presents the layer's drawable. Asking MTKView for a
+  // render pass here reserves a second drawable until this callback returns.
+  const CGSize size = view.drawableSize;
+  if (!view.window || !view.device || size.width <= 0 || size.height <= 0)
     return;
 
   view.layer.contentsScale = self.visage_window->dpiScale();
