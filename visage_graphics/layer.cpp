@@ -339,7 +339,17 @@ namespace visage {
 
     configure_view(submit_pass);
 
-    if (intermediate_layer_ && backdrop_count == 0)
+    // Canvas invalidates the complete window composite before presenting it.
+    // Start a fully replaced surface with a tile clear, not a load of the old
+    // drawable. A partial update must retain pixels outside its damage.
+    const bool full_surface = backdrop_count == 0 && invalid_rects_.size() == 1 &&
+                              invalid_rects_.begin()->second.size() == 1 &&
+                              invalid_rects_.begin()->second.front() == IBounds(0, 0, width_, height_);
+    if (full_surface && (window_handle_ || intermediate_layer_)) {
+      bgfx::setViewClear(submit_pass, BGFX_CLEAR_COLOR, 0x00000000);
+      bgfx::touch(submit_pass);
+    }
+    else if (intermediate_layer_ && backdrop_count == 0)
       clearInvalidRectAreas(submit_pass);
 
     while (!region_positions.empty()) {

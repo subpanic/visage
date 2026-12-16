@@ -543,6 +543,40 @@ TEST_CASE("Canvas edge cases", "[graphics]") {
 }
 
 #if !VISAGE_EMSCRIPTEN
+TEST_CASE("Partial damage preserves the backing surface across a full composite", "[graphics]") {
+  Region patch;
+  Canvas canvas;
+  canvas.setWindowless(128, 128);
+  patch.setBounds(0, 0, 32, 32);
+  canvas.addRegion(&patch);
+
+  canvas.setColor(0xff0000ff);
+  canvas.fill(0, 0, 128, 128);
+  canvas.beginRegion(&patch);
+  canvas.setColor(0xffff0000);
+  canvas.fill(0, 0, 32, 32);
+  canvas.endRegion();
+  canvas.submit();
+  REQUIRE(canvas.takeScreenshot().sample(16, 16).hexRed() == 255);
+
+  patch.invalidate();
+  canvas.beginRegion(&patch);
+  canvas.setColor(0xff00ff00);
+  canvas.fill(0, 0, 8, 8);
+  canvas.endRegion();
+  canvas.submit();
+  // The readback blit precedes draws in its view. Submit the changed
+  // composite first, then trigger the readback with another small update
+  // rather than takeScreenshot(), which invalidates the entire backing.
+  patch.invalidate();
+  canvas.layer(0)->requestScreenshot();
+  canvas.submit();
+  const auto& image = canvas.screenshot();
+  CHECK(image.sample(4, 4).hexGreen() == 255);
+  CHECK(image.sample(16, 16).hexBlue() == 255);
+  CHECK(image.sample(96, 96).hexBlue() == 255);
+}
+
 TEST_CASE("Canvas float atlas preserves retained and updated data across frames", "[graphics]") {
   static constexpr int kWidth = 128;
   static constexpr int kRetainedHeight = 48;
