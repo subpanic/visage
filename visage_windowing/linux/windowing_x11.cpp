@@ -1017,6 +1017,8 @@ namespace visage {
   }
 
   WindowX11::~WindowX11() {
+    if (last_active_window_ == this)
+      last_active_window_ = nullptr;
     NativeWindowLookup::instance().removeWindow(this);
 
     timer_thread_running_ = false;
